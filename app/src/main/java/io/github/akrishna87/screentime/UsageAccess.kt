@@ -32,10 +32,13 @@ object UsageAccess {
         val list = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
         // Newer phones can open this app's own switch; older ones show the list of apps.
         val direct = Intent(list).setData(Uri.fromParts("package", context.packageName, null))
-        try {
-            context.startActivity(direct)
-        } catch (e: ActivityNotFoundException) {
-            context.startActivity(list)
+        // A few phones have no usage access page at all; Settings itself is the closest thing there.
+        for (intent in listOf(direct, list, Intent(Settings.ACTION_SETTINGS))) {
+            try {
+                return context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                // Try the next one.
+            }
         }
     }
 
