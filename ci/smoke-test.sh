@@ -3,11 +3,13 @@
 # that its button opens the right settings page, then turns access on (as the Settings switch
 # would), uses Settings for a while, and checks Settings shows up with its time in the Day, Week
 # and Month views and on its own page. Takes screenshots along the way.
-# Usage: smoke-test.sh <apk> <output dir>
+# If the previous APK is there, it is installed first, so the new one has to install as an update.
+# Usage: smoke-test.sh <apk> <output dir> [previous apk]
 set -euo pipefail
 
 APK="$1"
 OUT="$2"
+PREVIOUS="${3:-}"
 PKG=io.github.akrishna87.screentime
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FIND="$HERE/find_text.py"
@@ -43,7 +45,12 @@ tap() { # tap <dump name> <text> [first|last|exact]
 }
 
 adb wait-for-device
+if [ -f "$PREVIOUS" ]; then
+  echo "--- Installing the previous build first"
+  adb install "$PREVIOUS"
+fi
 adb install -r "$APK"
+adb logcat -G 8M
 adb logcat -c
 
 echo "--- Opening the app: it should ask for usage access"
@@ -126,6 +133,8 @@ on_screen back "Apps" exact || fail "Back didn't return to the list"
 echo "--- Background sync is scheduled"
 adb shell dumpsys jobscheduler > "$OUT/jobs.txt"
 grep -q "$PKG" "$OUT/jobs.txt" || fail "the background sync job isn't scheduled"
+adb logcat -d -s WM-WorkerWrapper > "$OUT/worker.txt"
+grep -q "Worker result SUCCESS" "$OUT/worker.txt" || fail "the background sync didn't run"
 
 adb logcat -d > "$OUT/logcat.txt"
 if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt" && grep -A3 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -q "$PKG"; then
