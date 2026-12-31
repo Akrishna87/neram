@@ -8,7 +8,7 @@ import android.content.pm.PackageManager
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.temporal.ChronoUnit
+import java.time.temporal.ChronoField
 
 /** One day's usage: foreground time and opens per app, and screen time per hour. */
 class DayUsage {
@@ -32,69 +32,13 @@ class UsageReader(private val context: Context, private val zone: ZoneId) {
         val usm = context.getSystemService(UsageStatsManager::class.java)
         // Start a few hours early so an app that was already open at midnight counts from midnight.
         val events = usm.queryEvents(start - LOOKBACK_MS, now)
-        val homes = homeScreenPackages()
-
-        val days = HashMap<Long, DayUsage>()
-        val visible = HashMap<String, MutableSet<String>>() // package -> its activities on screen
-        val since = HashMap<String, Long>() // package -> when it came to the front
-        var lastApp: String? = null
-
-        fun dayOf(t: Long) = days.getOrPut(Instant.ofEpochMilli(t).atZone(zone).toLocalDate().toEpochDay()) { DayUsage() }
-
-        // Split the time at each hour (and so each midnight) so it lands in the right hour and day.
-        fun addTime(pkg: String, from: Long, to: Long) {
-            var t = maxOf(from, start)
-            while (t < to) {
-                val at = Instant.ofEpochMilli(t).atZone(zone)
-                val nextHour = at.truncatedTo(ChronoUnit.HOURS).plusHours(1).toInstant().toEpochMilli()
-                val end = minOf(to, nextHour)
-                val day = dayOf(t)
-                day.foregroundMs.merge(pkg, end - t, Long::plus)
-                day.hourMs[at.hour] += end - t
-                t = end
-            }
-        }
-
-        fun close(pkg: String, t: Long) {
-            visible.remove(pkg)
-            since.remove(pkg)?.let { addTime(pkg, it, t) }
-        }
-
-        fun closeAll(t: Long) = visible.keys.toList().forEach { close(it, t) }
-
+        val tally = UsageTally(start, zone, homeScreenPackages())
         val event = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-            val pkg = event.packageName ?: continue
-            val t = event.timeStamp
-            when (event.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> {
-                    // Time on the home screen isn't counted, and leaving it to an app counts as opening that app.
-                    if (pkg in homes) {
-                        lastApp = null
-                        continue
-                    }
-                    val activities = visible.getOrPut(pkg) { HashSet() }
-                    if (activities.isEmpty()) {
-                        since[pkg] = t
-                        if (pkg != lastApp && t >= start) dayOf(t).opens.merge(pkg, 1, Int::plus)
-                    }
-                    activities += event.className.orEmpty()
-                    lastApp = pkg
-                }
-                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> {
-                    val activities = visible[pkg] ?: continue
-                    activities -= event.className.orEmpty()
-                    if (activities.isEmpty()) close(pkg, t)
-                }
-                UsageEvents.Event.SCREEN_NON_INTERACTIVE,
-                UsageEvents.Event.KEYGUARD_SHOWN,
-                UsageEvents.Event.DEVICE_SHUTDOWN -> closeAll(t)
-            }
+            tally.add(event.eventType, event.packageName ?: continue, event.className.orEmpty(), event.timeStamp)
         }
-        // Whatever is still on screen (usually this app) counts until now.
-        closeAll(now)
-        return days
+        return tally.finish(now)
     }
 
     /**
@@ -115,5 +59,83 @@ class UsageReader(private val context: Context, private val zone: ZoneId) {
 
     private companion object {
         const val LOOKBACK_MS = 6 * 60 * 60 * 1000L
+    }
+}
+
+/** Adds up usage events, given in time order, into days. Only time from [start] on counts, and none in [homes]. */
+class UsageTally(private val start: Long, private val zone: ZoneId, private val homes: Set<String>) {
+    private val days = HashMap<Long, DayUsage>()
+    private val visible = HashMap<String, MutableSet<String>>() // package -> its activities on screen
+    private val paused = HashSet<Pair<String, String>>() // activities that left the front but haven't stopped yet
+    private val since = HashMap<String, Long>() // package -> when it came to the front
+    private var lastApp: String? = null
+
+    fun add(type: Int, pkg: String, activity: String, t: Long) {
+        when (type) {
+            UsageEvents.Event.ACTIVITY_RESUMED -> {
+                // Time on the home screen isn't counted, and leaving it to an app counts as opening that app.
+                if (pkg in homes) {
+                    lastApp = null
+                    return
+                }
+                val activities = visible.getOrPut(pkg) { HashSet() }
+                if (activities.isEmpty()) {
+                    since[pkg] = t
+                    if (pkg != lastApp && t >= start) dayOf(t).opens.merge(pkg, 1, Int::plus)
+                }
+                activities += activity
+                lastApp = pkg
+            }
+            UsageEvents.Event.ACTIVITY_PAUSED -> {
+                paused += pkg to activity
+                leave(pkg, activity, t)
+            }
+            // A stop normally follows a pause that already counted, and by then another screen of the
+            // same kind may be in front (one video opened from another), so only a stop without a
+            // pause, as after a crash, ends the app's time.
+            UsageEvents.Event.ACTIVITY_STOPPED -> if (!paused.remove(pkg to activity)) leave(pkg, activity, t)
+            UsageEvents.Event.SCREEN_NON_INTERACTIVE,
+            UsageEvents.Event.KEYGUARD_SHOWN,
+            UsageEvents.Event.DEVICE_SHUTDOWN -> closeAll(t)
+        }
+    }
+
+    /** Whatever is still on screen (usually this app) counts until [now]. */
+    fun finish(now: Long): Map<Long, DayUsage> {
+        closeAll(now)
+        return days
+    }
+
+    private fun dayOf(t: Long) = days.getOrPut(Instant.ofEpochMilli(t).atZone(zone).toLocalDate().toEpochDay()) { DayUsage() }
+
+    // Split the time at each hour (and so each midnight) so it lands in the right hour and day.
+    private fun addTime(pkg: String, from: Long, to: Long) {
+        var t = maxOf(from, start)
+        while (t < to) {
+            val at = Instant.ofEpochMilli(t).atZone(zone)
+            val nextHour = t + HOUR_MS - at.getLong(ChronoField.MILLI_OF_DAY) % HOUR_MS
+            val end = minOf(to, nextHour)
+            val day = dayOf(t)
+            day.foregroundMs.merge(pkg, end - t, Long::plus)
+            day.hourMs[at.hour] += end - t
+            t = end
+        }
+    }
+
+    private fun leave(pkg: String, activity: String, t: Long) {
+        val activities = visible[pkg] ?: return
+        activities -= activity
+        if (activities.isEmpty()) close(pkg, t)
+    }
+
+    private fun close(pkg: String, t: Long) {
+        visible.remove(pkg)
+        since.remove(pkg)?.let { addTime(pkg, it, t) }
+    }
+
+    private fun closeAll(t: Long) = visible.keys.toList().forEach { close(it, t) }
+
+    private companion object {
+        const val HOUR_MS = 60 * 60 * 1000L
     }
 }
